@@ -134,6 +134,14 @@ liblzx_compress_release_next_chunk(liblzx_compressor_t *stream);
 void
 liblzx_compress_end_input(liblzx_compressor_t *stream);
 
+/* Preloads an LZX-DELTA reference dictionary into the compression window
+ * before any input is added (CAB_DELTA variant only, dict_size <= window_size).
+ * Returns 0 on success, -1 on invalid arguments/state. */
+int
+liblzx_compress_set_window_data(liblzx_compressor_t *stream,
+                                const void *dict_data,
+                                size_t dict_size);
+
 #ifdef __cplusplus
 }
 #endif

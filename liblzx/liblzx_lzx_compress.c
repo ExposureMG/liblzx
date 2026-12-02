@@ -190,7 +190,11 @@
 
 #include <assert.h>
 
-#include <malloc.h>
+#ifdef _WIN32
+#  include <malloc.h>
+#else
+#  include <alloca.h>
+#endif
 
 /* Note: BT_MATCHFINDER_HASH2_ORDER must be defined before including
  * bt_matchfinder.h. */
@@ -567,10 +571,10 @@ struct liblzx_compressor {
  * (currently 32768).
  */
 static attrib_forceinline bool
-lzx_is_16_bit(size_t max_bufsize)
+lzx_is_16_bit(size_t max_bufsize, bool streaming)
 {
         STATIC_ASSERT(ARRAY_LEN(((struct liblzx_compressor *)0)->offset_slot_tab_1) == 32768);
-        return max_bufsize <= 32768;
+        return !streaming && max_bufsize <= 32768;
 }
 
 /*
@@ -2317,6 +2321,10 @@ static const uint16_t lzx_default_len_costs[LZX_LENCODE_NUM_SYMBOLS] = {
 static void
 fixed_rcp_approx(fixed32frac *result, uint32_t i)
 {
+        if (i == 0) {
+                result->value = 0;
+                return;
+        }
         result->value = ((uint64_t)0x100000000ull) / i;
 }
 
@@ -2575,7 +2583,7 @@ lzx_compress_near_optimal(struct liblzx_compressor * restrict c,
                           struct lzx_output_bitstream * restrict os,
                           bool is_16_bit)
 {
-        uint32_t max_offset                 = c->window_size;
+        uint32_t max_offset                 = c->window_size - 1 - LZX_OFFSET_ADJUSTMENT;
         const uint8_t *         in_next = in_begin;
         const uint8_t * const in_chunk_end = in_begin + in_nchunk;
         const uint8_t * const in_data_end = in_begin + in_ndata;
@@ -2585,10 +2593,10 @@ lzx_compress_near_optimal(struct liblzx_compressor * restrict c,
         uint32_t next_hashes[2] = {0, 0};
         struct lzx_lru_queue queue;
 
-        if (max_offset >= LZX_MAX_WINDOW_SIZE) {
-                /* Slightly shrink window to avoid offset values that are
-                 * greater than 21 bits. */
-                max_offset = LZX_MAX_WINDOW_SIZE - 1 - LZX_OFFSET_ADJUSTMENT;
+        if (in_data_end - in_next >= 4) {
+                uint32_t seq = get_unaligned_le32(in_next);
+                next_hashes[0] = lz_hash(seq & 0xFFFFFF, BT_MATCHFINDER_HASH3_ORDER);
+                next_hashes[1] = lz_hash(seq, BT_MATCHFINDER_HASH4_ORDER);
         }
 
         in_begin -= c->in_prefix_size;
@@ -2726,12 +2734,27 @@ lzx_compress_near_optimal(struct liblzx_compressor * restrict c,
                  * the input buffer that there cannot be any more matches, then
                  * just advance through the last few positions and record no
                  * matches. */
-                if (unlikely(max_produce_len > in_data_end - in_next)) {
+                if (unlikely(max_produce_len > in_chunk_end - in_next)) {
                         max_produce_len = in_chunk_end - in_next;
                         max_find_len = in_data_end - in_next;
                         nice_len = min_u32(max_produce_len, nice_len);
-                        if (max_find_len < BT_MATCHFINDER_REQUIRED_NBYTES) {
+                        if (max_produce_len < BT_MATCHFINDER_REQUIRED_NBYTES ||
+                            max_find_len < BT_MATCHFINDER_REQUIRED_NBYTES) {
                                 while (in_next != in_chunk_end) {
+                                        if (in_data_end - in_next >= BT_MATCHFINDER_REQUIRED_NBYTES) {
+                                                size_t min_match_pos = in_next - in_begin;
+                                                min_match_pos -= min_size(min_match_pos, max_offset);
+                                                uint32_t skip_nice = min_u32(c->nice_match_length,
+                                                                             (uint32_t)(in_data_end - in_next));
+                                                CALL_BT_MF(is_16_bit, c,
+                                                           bt_matchfinder_skip_byte,
+                                                           in_begin,
+                                                           min_match_pos,
+                                                           in_next - in_begin,
+                                                           skip_nice,
+                                                           c->max_search_depth,
+                                                           next_hashes);
+                                        }
                                         cache_ptr->length = 0;
                                         cache_ptr++;
                                         in_next++;
@@ -2901,6 +2924,9 @@ lzx_find_longest_repeat_offset_match(const uint8_t * const in_next,
 {
         STATIC_ASSERT(LZX_NUM_RECENT_OFFSETS == 3); /* loop is unrolled */
 
+        if (max_len < 3)
+                return 0;
+
         const uint32_t seq3 = load_u24_unaligned(in_next);
         const uint8_t *matchptr;
         unsigned best_rep_len = 0;
@@ -3002,7 +3028,7 @@ lzx_compress_lazy(struct liblzx_compressor * restrict c,
                   size_t in_ndata, struct lzx_output_bitstream * restrict os,
                   bool is_16_bit)
 {
-        uint32_t max_offset                 = c->window_size;
+        uint32_t max_offset                 = c->window_size - 1 - LZX_OFFSET_ADJUSTMENT;
         const uint8_t *         in_next = in_begin;
         const uint8_t * const in_chunk_end = in_begin + in_nchunk;
         const uint8_t *const in_data_end = in_begin + in_ndata;
@@ -3011,13 +3037,7 @@ lzx_compress_lazy(struct liblzx_compressor * restrict c,
         unsigned nice_len = min_uint(c->nice_match_length, max_find_len);
         STATIC_ASSERT(LZX_NUM_RECENT_OFFSETS == 3);
         uint32_t recent_offsets[LZX_NUM_RECENT_OFFSETS];
-        uint32_t next_hashes[2];
-
-        if (max_offset >= LZX_MAX_WINDOW_SIZE) {
-                /* Slightly shrink window to avoid offset values that are
-                 * greater than 21 bits. */
-                max_offset = LZX_MAX_WINDOW_SIZE - 1 - LZX_OFFSET_ADJUSTMENT;
-        }
+        uint32_t next_hashes[2] = {0, 0};
 
         in_begin -= c->in_prefix_size;
 
@@ -3028,8 +3048,14 @@ lzx_compress_lazy(struct liblzx_compressor * restrict c,
                         recent_offsets[i] = c->lru_queue[i];
                 }
 
-                next_hashes[0] = c->next_hashes[0];
-                next_hashes[1] = c->next_hashes[1];
+                if (in_data_end - in_next >= 4) {
+                        uint32_t seq = get_unaligned_le32(in_next);
+                        next_hashes[0] = lz_hash(seq & 0xFFFFFF, HC_MATCHFINDER_HASH3_ORDER);
+                        next_hashes[1] = lz_hash(seq, HC_MATCHFINDER_HASH4_ORDER);
+                } else {
+                        next_hashes[0] = c->next_hashes[0];
+                        next_hashes[1] = c->next_hashes[1];
+                }
         }
 
         do {
@@ -3122,10 +3148,12 @@ lzx_compress_lazy(struct liblzx_compressor * restrict c,
                          * position.  If we find one and it's "better" than the
                          * explicit offset match we found, then go ahead and
                          * choose the repeat offset match immediately. */
-                        best_rep_len = lzx_find_longest_repeat_offset_match(in_next,
-                                                                            recent_offsets,
-                                                                            max_produce_len,
-                                                                            &best_rep_idx);
+                        best_rep_len = (max_produce_len >= 3)
+                            ? lzx_find_longest_repeat_offset_match(in_next,
+                                                                   recent_offsets,
+                                                                   max_produce_len,
+                                                                   &best_rep_idx)
+                            : 0;
                         in_next++;
 
                         if (best_rep_len != 0 &&
@@ -3146,7 +3174,7 @@ lzx_compress_lazy(struct liblzx_compressor * restrict c,
                          * position.
                          */
 
-                        if (cur_len >= nice_len) {
+                        if (cur_len >= nice_len || cur_len < 3 || in_chunk_end - in_next < 3) {
                                 skip_len = cur_len - 1;
                                 goto choose_cur_match;
                         }
@@ -3189,10 +3217,12 @@ lzx_compress_lazy(struct liblzx_compressor * restrict c,
                         next_adjusted_offset = next_offset + LZX_OFFSET_ADJUSTMENT;
                         next_score = lzx_explicit_offset_match_score(next_len, next_adjusted_offset);
 
-                        best_rep_len = lzx_find_longest_repeat_offset_match(in_next,
-                                                                            recent_offsets,
-                                                                            max_produce_len,
-                                                                            &best_rep_idx);
+                        best_rep_len = (max_produce_len >= 3)
+                            ? lzx_find_longest_repeat_offset_match(in_next,
+                                                                   recent_offsets,
+                                                                   max_produce_len,
+                                                                   &best_rep_idx)
+                            : 0;
                         in_next++;
 
                         if (best_rep_len != 0 &&
@@ -3343,14 +3373,14 @@ lzx_get_compressor_size(size_t window_size, unsigned compression_level,
 {
 
         if (compression_level <= MAX_FAST_LEVEL) {
-                if (lzx_is_16_bit(window_size))
+                if (lzx_is_16_bit(window_size, streaming))
                         return offsetof(struct liblzx_compressor, hc_mf_16) +
                                hc_matchfinder_size_16(window_size, streaming);
                 else
                         return offsetof(struct liblzx_compressor, hc_mf_32) +
                                hc_matchfinder_size_32(window_size, streaming);
         } else {
-                if (lzx_is_16_bit(window_size))
+                if (lzx_is_16_bit(window_size, streaming))
                         return offsetof(struct liblzx_compressor, bt_mf_16) +
                                bt_matchfinder_size_16(window_size, streaming);
                 else
@@ -3367,8 +3397,12 @@ lzx_reset(struct liblzx_compressor *c)
         c->codes_index = 0;
         memset(&c->codes[1].lens, 0, sizeof(struct lzx_lens));
 
-        /* Reset the E8 preprocessor offset */
+        /* Reset the E8 preprocessor offset and streaming state */
         c->e8_chunk_offset = 0;
+        c->first_block = true;
+        c->flushing = false;
+        c->in_used = 0;
+        c->out_chunk.size = 0;
 
         /* Reset the streaming prefix */
         c->in_prefix_size = 0;
@@ -3457,7 +3491,7 @@ liblzx_compress_create(const struct liblzx_compress_properties *props)
         if (props->compression_level <= MAX_FAST_LEVEL) {
 
                 /* Fast compression: Use lazy parsing. */
-                if (lzx_is_16_bit(props->window_size)) {
+                if (lzx_is_16_bit(props->window_size, streaming)) {
                         c->reset = lzx_reset_lazy_16;
                         c->impl = lzx_compress_lazy_16;
                         c->cull = lzx_cull_lazy_16;
@@ -3479,7 +3513,7 @@ liblzx_compress_create(const struct liblzx_compress_properties *props)
         } else {
 
                 /* Normal / high compression: Use near-optimal parsing. */
-                if (lzx_is_16_bit(c->window_size)) {
+                if (lzx_is_16_bit(c->window_size, streaming)) {
                         c->reset = lzx_reset_near_optimal_16;
                         c->impl = lzx_compress_near_optimal_16;
                         c->cull = lzx_cull_near_optimal_16;
@@ -3530,9 +3564,9 @@ lzx_compress_chunk(struct liblzx_compressor *c)
 {
         struct lzx_output_bitstream os;
         size_t result;
-        bool e8_preprocess_enabled = (c->e8_chunk_offset < 0x40000000);
+        bool e8_preprocess_enabled = (c->e8_file_size != 0 && c->e8_chunk_offset < 0x40000000);
         bool next_e8_preprocess_enabled =
-            (c->e8_chunk_offset + c->chunk_size < 0x40000000);
+            (c->e8_file_size != 0 && c->e8_chunk_offset + c->chunk_size < 0x40000000);
         uint32_t chunk_size = min_u32(c->chunk_size, c->in_used);
         uint32_t next_chunk_preprocess_size = 0;
 
@@ -3581,7 +3615,9 @@ lzx_compress_chunk(struct liblzx_compressor *c)
         c->in_prefix_size += (uint32_t)chunk_size;
         c->in_used -= chunk_size;
 
-        if (c->in_prefix_size >= c->window_size * 2) {
+        if (c->in_prefix_size > c->window_size &&
+            (c->in_buffer_capacity - c->in_prefix_size) <
+                c->chunk_size + LZX_MAX_MATCH_LEN + LZX_E8_FILTER_TAIL_SIZE) {
                 uint32_t cull_amount = (c->in_prefix_size - c->window_size);
 
                 in = (uint8_t *)c->in_buffer + c->in_prefix_size;
@@ -3666,4 +3702,57 @@ liblzx_compress_end_input(liblzx_compressor_t *c)
                         c->out_chunk.size = lzx_compress_chunk(c);
                 }
         }
+}
+
+int
+liblzx_compress_set_window_data(liblzx_compressor_t *c,
+                                const void *dict_data,
+                                size_t dict_size)
+{
+        if (!c || c->variant == LIBLZX_VARIANT_WIM)
+                return -1;
+        if (dict_size > c->window_size)
+                return -1;
+        if (c->in_prefix_size != 0 || c->in_used != 0 || !c->first_block || c->flushing)
+                return -1;
+        if (dict_size == 0)
+                return 0;
+        if (!dict_data)
+                return -1;
+
+        uint8_t *buf = (uint8_t *)c->in_buffer;
+        memcpy(buf, dict_data, dict_size);
+        c->in_prefix_size = (uint32_t)dict_size;
+
+        if (dict_size >= 5) {
+                if (c->impl == lzx_compress_near_optimal_32) {
+                        uint32_t next_hashes[2];
+                        uint32_t seq = get_unaligned_le32(buf);
+                        next_hashes[0] = lz_hash(seq & 0xFFFFFF, BT_MATCHFINDER_HASH3_ORDER);
+                        next_hashes[1] = lz_hash(seq, BT_MATCHFINDER_HASH4_ORDER);
+                        for (size_t pos = 0; pos + BT_MATCHFINDER_REQUIRED_NBYTES <= dict_size; pos++) {
+                                bt_matchfinder_skip_byte_32(&c->bt_mf_32,
+                                                            buf,
+                                                            0,
+                                                            (ptrdiff_t)pos,
+                                                            min_u32(c->nice_match_length,
+                                                                    (uint32_t)(dict_size - pos)),
+                                                            c->max_search_depth,
+                                                            next_hashes);
+                        }
+                } else if (c->impl == lzx_compress_lazy_32) {
+                        uint32_t next_hashes[2];
+                        uint32_t seq = get_unaligned_le32(buf);
+                        next_hashes[0] = lz_hash(seq & 0xFFFFFF, HC_MATCHFINDER_HASH3_ORDER);
+                        next_hashes[1] = lz_hash(seq, HC_MATCHFINDER_HASH4_ORDER);
+                        hc_matchfinder_skip_bytes_32(&c->hc_mf_32,
+                                                     buf,
+                                                     buf,
+                                                     buf + dict_size,
+                                                     (uint32_t)(dict_size - HC_MATCHFINDER_REQUIRED_NBYTES),
+                                                     next_hashes);
+                }
+        }
+
+        return 0;
 }

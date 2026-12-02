@@ -144,11 +144,12 @@ TEMPLATED(matchfinder_rebase)(mf_pos_t * mf_base, size_t count,
 static attrib_forceinline size_t
 TEMPLATED(bt_matchfinder_size)(size_t max_bufsize, bool streaming)
 {
-        const size_t streaming_bufsize_mul = streaming ? 4 : 2;
+        const size_t streaming_positions =
+            streaming ? (max_bufsize * 2 + LZX_MAX_MATCH_LEN + LZX_E8_FILTER_TAIL_SIZE) : max_bufsize;
 
         const size_t base_size =
             sizeof(struct TEMPLATED(bt_matchfinder)) +
-            (streaming_bufsize_mul * max_bufsize * sizeof(mf_pos_t));
+            (streaming_positions * 2 * sizeof(mf_pos_t));
 
         return base_size;
 }
@@ -438,9 +439,16 @@ static attrib_forceinline void
 TEMPLATED(bt_matchfinder_cull)(struct TEMPLATED(bt_matchfinder) * mf,
                                uint32_t cull_size, uint32_t window_size)
 {
-        size_t mf_size = TEMPLATED(bt_matchfinder_size)(window_size, true);
+        const size_t header_count =
+            sizeof(struct TEMPLATED(bt_matchfinder)) / sizeof(mf_pos_t);
+        const size_t keep_entries = (size_t)window_size * 2;
+        const size_t total_entries = (size_t)window_size * 4;
 
-        const size_t mf_count = mf_size / sizeof(mf_pos_t);
-
-        TEMPLATED(matchfinder_rebase)((mf_pos_t *)mf, mf_count, cull_size);
+        memmove(&mf->child_tab[0], &mf->child_tab[(size_t)cull_size * 2],
+                keep_entries * sizeof(mf_pos_t));
+        TEMPLATED(matchfinder_rebase)((mf_pos_t *)mf,
+                                      header_count + keep_entries,
+                                      cull_size);
+        memset(&mf->child_tab[keep_entries], 0xFF,
+               (total_entries - keep_entries) * sizeof(mf_pos_t));
 }
