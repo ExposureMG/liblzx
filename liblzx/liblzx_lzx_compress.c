@@ -190,12 +190,6 @@
 
 #include <assert.h>
 
-#ifdef _WIN32
-#  include <malloc.h>
-#else
-#  include <alloca.h>
-#endif
-
 /* Note: BT_MATCHFINDER_HASH2_ORDER must be defined before including
  * bt_matchfinder.h. */
 
@@ -928,12 +922,13 @@ lzx_write_compressed_code(struct lzx_output_bitstream *os,
         uint32_t precode_freqs[LZX_PRECODE_NUM_SYMBOLS];
         uint8_t precode_lens[LZX_PRECODE_NUM_SYMBOLS];
         uint32_t precode_codewords[LZX_PRECODE_NUM_SYMBOLS];
-        unsigned *precode_items = (unsigned *)alloca(sizeof(unsigned) * num_lens);
+        unsigned precode_items[LZX_MAINCODE_MAX_NUM_SYMBOLS];
         unsigned num_precode_items;
         unsigned precode_item;
         unsigned precode_sym;
         unsigned i;
         uint8_t saved = lens[num_lens];
+        assert(num_lens <= ARRAY_LEN(precode_items));
         *(uint8_t *)(lens + num_lens) = 0x80;
 
         for (i = 0; i < LZX_PRECODE_NUM_SYMBOLS; i++)
@@ -2234,7 +2229,7 @@ log2_fixed_fast_normalized(const fixed32 *value, int multiplier_bits)
                 mantissa_log2 += log2_fixed_table_1[mantissa_byte - 1];
         }
 
-        final_log = (int64_t)mantissa_log2 + ((int64_t)base_pos << 32);
+        final_log = (int64_t)mantissa_log2 + ((int64_t)base_pos * ((int64_t)1 << 32));
         final_log /= ((int64_t)1 << (32 - multiplier_bits));
 
         return (int32_t)final_log;
